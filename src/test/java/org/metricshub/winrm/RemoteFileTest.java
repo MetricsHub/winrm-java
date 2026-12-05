@@ -42,6 +42,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
@@ -266,6 +267,84 @@ class RemoteFileTest {
 		}
 	}
 
+	/** The 8-byte little-endian size that starts the output of a sized read, followed by the content. */
+	private static byte[] sized(final long size, final byte[] content) {
+		return ByteBuffer.allocate(RemoteFiles.SIZE_LENGTH + content.length)
+			.order(ByteOrder.LITTLE_ENDIAN)
+			.putLong(size)
+			.put(content)
+			.array();
+	}
+
+	@Test
+	void readRangeReturnsTheBytesAndTheSizeWhereverTheChunksAreCut() throws Exception {
+		final byte[] output = sized(1_234_567_890_123L, ascii("tail of the log"));
+		// The size itself is cut in two by the protocol chunking.
+		enqueueRead(0, null, Arrays.copyOfRange(output, 0, 3), Arrays.copyOfRange(output, 3, output.length));
+		try (WinRMClient client = client()) {
+			final RemoteFile.Range range = client.file(PATH).offset(-15).length(15).readRange();
+			assertEquals("tail of the log", new String(range.bytes(), StandardCharsets.US_ASCII));
+			assertEquals(1_234_567_890_123L, range.size());
+		}
+		final String script = sentScript();
+		assertTrue(script.contains("$n=[long]-15;$l=[long]15;"), script);
+		assertTrue(script.contains("[BitConverter]::GetBytes($f.Length).CopyTo($b,0);$k=8;"), script);
+		// Only the sized read writes the size.
+		assertFalse(RemoteFiles.readScript(PATH, 0, -1).contains("CopyTo($b,0)"));
+	}
+
+	@Test
+	void readRangeHonorsAnExplicitLengthOverTheCapButCapsAWholeRead() throws Exception {
+		enqueueRead(0, null, sized(100, new byte[50]));
+		try (WinRMClient client = client()) {
+			final RemoteFile.Range range = client.file(PATH).maxBytes(10).length(100).readRange();
+			assertEquals(50, range.bytes().length);
+			assertEquals(100, range.size());
+		}
+		assertTrue(sentScript().contains("$l=[long]100;"), sentScript());
+
+		server.close();
+		server = new FakeWsmanServer(DOMAIN, USER, PASSWORD);
+		enqueueRead(0, null, sized(100, new byte[11]));
+		try (WinRMClient client = client()) {
+			final RemoteFile file = client.file(PATH).maxBytes(10);
+			final WinRMClientException e = assertThrows(WinRMClientException.class, file::readRange);
+			assertTrue(e.getMessage().contains("10-byte cap"), e.getMessage());
+		}
+		assertTrue(sentScript().contains("$l=[long]11;"), sentScript());
+	}
+
+	@Test
+	void readRangeOfAnEmptyRangeStillReportsTheSize() throws Exception {
+		enqueueRead(0, null, sized(42, new byte[0]));
+		try (WinRMClient client = client()) {
+			final RemoteFile.Range range = client.file(PATH).offset(42).readRange();
+			assertEquals(0, range.bytes().length);
+			assertEquals(42, range.size());
+		}
+	}
+
+	@Test
+	void readRangeOfAMissingFileThrowsNoSuchFileException() {
+		enqueueRead(RemoteFiles.EXIT_NOT_FOUND, "Could not find file", new byte[0]);
+		try (WinRMClient client = client()) {
+			final RemoteFile file = client.file(PATH);
+			final NoSuchFileException e = assertThrows(NoSuchFileException.class, file::readRange);
+			assertEquals(PATH, e.getFile());
+			assertTrue(e.getReason().contains("not found"), e.getReason());
+		}
+	}
+
+	@Test
+	void readRangeRejectsAnOutputWithoutTheSize() {
+		enqueueRead(0, null, new byte[] { 1, 2, 3 });
+		try (WinRMClient client = client()) {
+			final RemoteFile file = client.file(PATH);
+			final WinRMClientException e = assertThrows(WinRMClientException.class, file::readRange);
+			assertTrue(e.getMessage().contains("Unexpected output"), e.getMessage());
+		}
+	}
+
 	@Test
 	void aPathTooLongForTheCommandLineIsRefusedBeforeAnythingIsSent() {
 		try (WinRMClient client = client()) {
@@ -274,6 +353,9 @@ class RemoteFileTest {
 			assertTrue(e.getMessage().contains("too long"), e.getMessage());
 			// Just under the limit still fits: the script is not uploaded as a file.
 			assertTrue(CommandRequest.encodePowerShell(RemoteFiles.readScript("C:\\" + "a".repeat(1500), -8192, 1)) != null);
+			assertTrue(
+				CommandRequest.encodePowerShell(RemoteFiles.readScript("C:\\" + "a".repeat(1440), -8192, 1, true)) != null
+			);
 		}
 		assertEquals(0, server.decryptedRequests().size());
 	}

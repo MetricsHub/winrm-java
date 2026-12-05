@@ -56,8 +56,8 @@ import org.metricshub.winrm.exceptions.WinRMTimeoutException;
  * A file or directory on the remote host, obtained with {@link WinRMClient#file(String)}: read a
  * file's content — whole, as a byte range, or as a stream — download it to a local file, or
  * compute its digest, get its properties ({@link #info()}, {@link #exists()}), or {@link #list()} a
- * directory. Nothing is sent until a terminal ({@link #readBytes()}, {@link #readText(Charset)},
- * {@link #openStream()}, {@link #openReader(Charset)}, {@link #downloadTo(Path)},
+ * directory. Nothing is sent until a terminal ({@link #readBytes()}, {@link #readRange()},
+ * {@link #readText(Charset)}, {@link #openStream()},{@link #openReader(Charset)}, {@link #downloadTo(Path)},
  * {@link #digest(String)}, {@link #info()}, {@link #exists()}) is called.
  *
  * <pre>{@code
@@ -79,7 +79,8 @@ import org.metricshub.winrm.exceptions.WinRMTimeoutException;
  * needs PowerShell (2.0 or later) in {@code FullLanguage} mode.
  * <p>
  * The file is opened with a share mode that tolerates other writers, so a log being written by a
- * running service can be read; a file held with an exclusive lock (e.g. {@code pagefile.sys})
+ * running service can be read, and lets them rename or delete it, so a read never blocks a log
+ * rotation; a file held with an exclusive lock (e.g. {@code pagefile.sys})
  * fails with a sharing violation. A read writes nothing on the host: its script travels on the
  * command line, which limits the path to about 1,500 characters (fewer with non-Latin
  * characters) — a longer path fails before anything is sent. Ranges are <b>byte</b> ranges, and
@@ -189,7 +190,7 @@ public final class RemoteFile {
 
 	/**
 	 * Override the client's timeout for this request. For the blocking terminals
-	 * ({@link #readBytes()}, {@link #readText(Charset)}, {@link #downloadTo(Path)},
+	 * ({@link #readBytes()}, {@link #readRange()}, {@link #readText(Charset)}, {@link #downloadTo(Path)},
 	 * {@link #digest(String)}, {@link #info()}, {@link #exists()}) it is a wall-clock deadline for
 	 * the whole operation; for {@link #openStream()} and
 	 * {@link #openReader(Charset)} it is an <i>inactivity</i> timeout, the longest silence
@@ -216,25 +217,78 @@ public final class RemoteFile {
 	public byte[] readBytes() {
 		final long requested = length < 0 ? maxBytes + 1 : Math.min(length, maxBytes + 1);
 		return blocking(() -> {
-			try (InputStream in = open(requested)) {
-				final byte[] content = in.readNBytes((int) requested);
-				if (content.length > maxBytes) {
-					throw new WinRMClientException(
-						String.format(
-							"Remote file %s on %s exceeds the %d-byte cap of readBytes(): raise maxBytes(...), read a range, or use openStream()",
-							path,
-							client.hostname(),
-							maxBytes
-						)
-					);
-				}
-				// A read that filled exactly the requested length stops short of the end of the
-				// stream: drain it (the host sends nothing past the length) so the script's exit code
-				// is still checked and a late failure is not reported as a successful read.
-				in.transferTo(OutputStream.nullOutputStream());
-				return content;
+			try (InputStream in = open(requested, false)) {
+				return readContent(in, requested, true);
 			}
 		});
+	}
+
+	/**
+	 * Read the content (the whole file, or the configured range) into memory, byte-exact, together
+	 * with the length of the file when the read opened it — one remote invocation. Comparing that
+	 * size with the position a previous read ended at tells whether a log grew, stayed as it was, or
+	 * was truncated or replaced, without a separate {@link #info()}.
+	 * <p>
+	 * An explicit {@link #length(long)} bounds the read, whatever {@link #maxBytes(long)}: reading
+	 * a range never fails on the cap. Without a length, the read goes to the end of the file and is
+	 * capped like {@link #readBytes()}.
+	 *
+	 * @return the content and the size of the file
+	 * @throws NoSuchFileException when the file, or its directory, does not exist
+	 * @throws WinRMClientException when the content exceeds {@link #maxBytes(long)} (no length
+	 *         set), or the file cannot be read (a directory, access denied, sharing violation,
+	 *         PowerShell unavailable or constrained)
+	 * @throws WinRMTimeoutException when the timeout elapses first
+	 */
+	public Range readRange() throws NoSuchFileException {
+		final long requested = length < 0 ? maxBytes + 1 : Math.min(length, MAX_ARRAY_SIZE);
+		try {
+			return blocking(() -> {
+				try (InputStream in = open(requested, true)) {
+					final byte[] size = in.readNBytes(RemoteFiles.SIZE_LENGTH);
+					if (size.length != RemoteFiles.SIZE_LENGTH) {
+						throw new WinRMClientException(
+							String.format("Unexpected output while reading remote file %s on %s", path, client.hostname())
+						);
+					}
+					return new Range(
+						readContent(in, requested, length < 0),
+						ByteBuffer.wrap(size).order(ByteOrder.LITTLE_ENDIAN).getLong()
+					);
+				}
+			});
+		} catch (final RemoteFiles.NotFoundException e) {
+			final NoSuchFileException notFound = new NoSuchFileException(path, null, e.getMessage());
+			notFound.initCause(e);
+			throw notFound;
+		}
+	}
+
+	/**
+	 * Read at most {@code requested} bytes of a content stream, then drain it.
+	 *
+	 * @param in the content stream
+	 * @param requested how many bytes to read at most, as sent to the host
+	 * @param capped whether more than {@link #maxBytes(long)} bytes is a failure
+	 * @return the content
+	 */
+	private byte[] readContent(final InputStream in, final long requested, final boolean capped) throws IOException {
+		final byte[] content = in.readNBytes((int) requested);
+		if (capped && content.length > maxBytes) {
+			throw new WinRMClientException(
+				String.format(
+					"Remote file %s on %s exceeds the %d-byte cap of readBytes(): raise maxBytes(...), read a range, or use openStream()",
+					path,
+					client.hostname(),
+					maxBytes
+				)
+			);
+		}
+		// A read that filled exactly the requested length stops short of the end of the stream:
+		// drain it (the host sends nothing past the length) so the script's exit code is still
+		// checked and a late failure is not reported as a successful read.
+		in.transferTo(OutputStream.nullOutputStream());
+		return content;
 	}
 
 	/**
@@ -272,7 +326,7 @@ public final class RemoteFile {
 	 * @throws WinRMTimeoutException when the host does not answer in time
 	 */
 	public InputStream openStream() {
-		return open(length);
+		return open(length, false);
 	}
 
 	/**
@@ -600,9 +654,45 @@ public final class RemoteFile {
 		return new RemoteDirectoryListing(client, path).timeout(timeout);
 	}
 
-	/** Start the remote read of the configured offset and the given length ({@code -1}: to the end). */
-	private InputStream open(final long readLength) {
-		return RemoteFiles.open(client, path, RemoteFiles.readScript(path, offset, readLength), timeout);
+	/**
+	 * Start the remote read of the configured offset and the given length ({@code -1}: to the end),
+	 * preceded by the size of the file when {@code sized}.
+	 */
+	private InputStream open(final long readLength, final boolean sized) {
+		return RemoteFiles.open(client, path, RemoteFiles.readScript(path, offset, readLength, sized), timeout);
+	}
+
+	/** The result of {@link #readRange()}: the bytes read and the size of the file. */
+	@SuppressFBWarnings(value = "EI_EXPOSE_REP", justification = "An immutable-by-contract "
+		+ "result handed over once: copying a content of up to 2 GiB would double the memory")
+	public static final class Range {
+
+		private final byte[] bytes;
+		private final long size;
+
+		private Range(final byte[] bytes, final long size) {
+			this.bytes = bytes;
+			this.size = size;
+		}
+
+		/**
+		 * Get the bytes read, byte-exact.
+		 *
+		 * @return the content (the array itself, not a copy)
+		 */
+		public byte[] bytes() {
+			return bytes;
+		}
+
+		/**
+		 * Get the length of the file when the read opened it, before seeking (a negative offset
+		 * counts from it). A file that grows during the read can yield bytes past this size.
+		 *
+		 * @return the size of the file, in bytes
+		 */
+		public long size() {
+			return size;
+		}
 	}
 
 	private <T> T blocking(final Callable<T> task) {

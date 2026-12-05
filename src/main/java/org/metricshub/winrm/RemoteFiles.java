@@ -111,10 +111,11 @@ final class RemoteFiles {
 	/**
 	 * Open the file with a share mode that tolerates other writers ({@code ReadWrite}) — a log
 	 * written by a running service is the most common thing to read, and {@code File.OpenRead}
-	 * fails on it.
+	 * fails on it — and lets them rename or delete it ({@code Delete}), so a read in progress never
+	 * makes the application's own log rotation fail.
 	 */
 	private static final String OPEN_FILE = PREAMBLE + "if([IO.Directory]::Exists($p)){exit 6};"
-		+ "try{$f=[IO.File]::Open($p,'Open','Read','ReadWrite')}catch{fail $_.Exception};";
+		+ "try{$f=[IO.File]::Open($p,'Open','Read','ReadWrite,Delete')}catch{fail $_.Exception};";
 
 	/**
 	 * The opening of the metadata scripts, after {@link #PREAMBLE}: the record writer and the path
@@ -188,19 +189,34 @@ final class RemoteFiles {
 	 * Read a byte range: resolve a negative offset from the size of the <i>open</i> stream (so a
 	 * growing log is tailed from its current end), seek, and write at most {@code length} bytes
 	 * ({@code -1}: to the end), block by block. Seeking past the end is legal and reads nothing.
-	 * {@code %d} are the offset, the length and the block size.
+	 * {@code %d} are the offset, the length and the block size; the two {@code %s} are empty, or
+	 * {@link #SIZE} and {@link #SIZE_ALONE} for a sized read.
 	 * <p>
 	 * Each block goes to the raw stdout stream as ONE write: the WinRM service reads the pipe at
 	 * most once per timer tick, taking only what is in the pipe, and {@code [Console]::Out} (an
 	 * auto-flushing writer with a small buffer) cuts its output into 256-byte writes that leave each
-	 * read with about 4 KiB — 5 to 6 times slower (measured on Windows 2008 R2 and 2022).
+	 * read with about 4 KiB — 5 to 6 times slower (measured on Windows 2008 R2 and 2022). So the
+	 * size of a sized read is not a write of its own: the {@code $k} bytes it fills at the start of
+	 * the buffer go with the first block (an unset {@code $k} counts as 0).
 	 */
 	private static final String READ_RANGE = "try{$n=[long]%d;$l=[long]%d;"
 		+ "if($n -lt 0){$n=[Math]::Max([long]0,$f.Length+$n)};"
-		+ "$f.Position=$n;$b=New-Object byte[] %d;$o=[Console]::OpenStandardOutput();"
-		+ "while($l -ne 0){$c=$b.Length;if($l -gt 0 -and $l -lt $c){$c=[int]$l};"
-		+ "$r=$f.Read($b,0,$c);if($r -le 0){break};" + "$o.Write($b,0,$r);if($l -gt 0){$l-=$r}};"
-		+ "$o.Flush()}catch{fail $_.Exception}finally{$f.Close()}";
+		+ "$f.Position=$n;$b=New-Object byte[] %d;$o=[Console]::OpenStandardOutput();%s"
+		+ "while($l -ne 0){$c=$b.Length-$k;if($l -gt 0 -and $l -lt $c){$c=[int]$l};"
+		+ "$r=$f.Read($b,$k,$c);if($r -le 0){break};" + "$o.Write($b,0,$k+$r);$k=0;if($l -gt 0){$l-=$r}};"
+		+ "%s$o.Flush()}catch{fail $_.Exception}finally{$f.Close()}";
+
+	/**
+	 * The start of a sized read's output (see {@link #READ_RANGE}): the length of the file at open,
+	 * {@link #SIZE_LENGTH} bytes, little-endian, like the size of {@link #PROBE}.
+	 */
+	private static final String SIZE = "[BitConverter]::GetBytes($f.Length).CopyTo($b,0);$k=8;";
+
+	/** Write the size alone when the sized read read nothing. */
+	private static final String SIZE_ALONE = "if($k){$o.Write($b,0,8)};";
+
+	/** The length of the size that starts the output of a sized {@link #readScript}. */
+	static final int SIZE_LENGTH = 8;
 
 	/** Hash the whole file and write the raw digest. {@code %s} is the algorithm. */
 	private static final String DIGEST = "try{$h=[Security.Cryptography.HashAlgorithm]::Create('%s');"
@@ -229,7 +245,22 @@ final class RemoteFiles {
 	 * @return the PowerShell script
 	 */
 	static String readScript(final String path, final long offset, final long length) {
-		return openFile(path) + String.format(READ_RANGE, offset, length, BLOCK_SIZE);
+		return readScript(path, offset, length, false);
+	}
+
+	/**
+	 * Build the script writing a byte range of the file, optionally preceded by the length of the
+	 * file at open ({@link #SIZE_LENGTH} bytes, little-endian).
+	 *
+	 * @param path the remote file
+	 * @param offset the byte position to start from; negative counts from the end of the file
+	 * @param length how many bytes to read at most, or {@code -1} to read to the end
+	 * @param sized whether the output starts with the length of the file
+	 * @return the PowerShell script
+	 */
+	static String readScript(final String path, final long offset, final long length, final boolean sized) {
+		return openFile(path)
+			+ String.format(READ_RANGE, offset, length, BLOCK_SIZE, sized ? SIZE : "", sized ? SIZE_ALONE : "");
 	}
 
 	/**
@@ -590,7 +621,7 @@ final class RemoteFiles {
 	) {
 		switch (exitCode) {
 		case EXIT_NOT_FOUND:
-			return new WinRMClientException(String.format("Remote path not found on %s: %s", hostname, path));
+			return new NotFoundException(String.format("Remote path not found on %s: %s", hostname, path));
 		case EXIT_SHARING_VIOLATION:
 			return new WinRMClientException(
 				String.format(
@@ -626,6 +657,16 @@ final class RemoteFiles {
 					stderr.isBlank() ? "" : ": " + stderr.strip()
 				)
 			);
+		}
+	}
+
+	/** The failure of a script that did not find the path ({@link #EXIT_NOT_FOUND}). */
+	static final class NotFoundException extends WinRMClientException {
+
+		private static final long serialVersionUID = 1L;
+
+		private NotFoundException(final String message) {
+			super(message);
 		}
 	}
 
