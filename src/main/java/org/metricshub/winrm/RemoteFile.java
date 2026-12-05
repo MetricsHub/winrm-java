@@ -57,7 +57,7 @@ import org.metricshub.winrm.exceptions.WinRMTimeoutException;
  * file's content — whole, as a byte range, or as a stream — download it to a local file, or
  * compute its digest, get its properties ({@link #info()}, {@link #exists()}), or {@link #list()} a
  * directory. Nothing is sent until a terminal ({@link #readBytes()}, {@link #readRange()},
- * {@link #readText(Charset)}, {@link #openStream()},{@link #openReader(Charset)}, {@link #downloadTo(Path)},
+ * {@link #readText(Charset)}, {@link #openStream()}, {@link #openReader(Charset)}, {@link #downloadTo(Path)},
  * {@link #digest(String)}, {@link #info()}, {@link #exists()}) is called.
  *
  * <pre>{@code
@@ -227,7 +227,9 @@ public final class RemoteFile {
 	 * Read the content (the whole file, or the configured range) into memory, byte-exact, together
 	 * with the length of the file when the read opened it — one remote invocation. Comparing that
 	 * size with the position a previous read ended at tells whether a log grew, stayed as it was, or
-	 * was truncated or replaced, without a separate {@link #info()}.
+	 * was truncated (or replaced by a file still smaller than that position), without a separate
+	 * {@link #info()}. A replacement that already grew past the position looks like growth: telling
+	 * them apart takes another check, such as a hash of the first bytes.
 	 * <p>
 	 * An explicit {@link #length(long)} bounds the read, whatever {@link #maxBytes(long)}: reading
 	 * a range never fails on the cap. Without a length, the read goes to the end of the file and is

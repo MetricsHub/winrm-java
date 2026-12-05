@@ -288,7 +288,9 @@ class RemoteFileTest {
 		}
 		final String script = sentScript();
 		assertTrue(script.contains("$n=[long]-15;$l=[long]15;"), script);
-		assertTrue(script.contains("[BitConverter]::GetBytes($f.Length).CopyTo($b,0);$k=8;"), script);
+		assertTrue(script.contains("[BitConverter]::GetBytes($s).CopyTo($b,0);$k=8;"), script);
+		// The length is read once: the size reported is the one the negative offset counts from.
+		assertEquals(script.indexOf("$f.Length"), script.lastIndexOf("$f.Length"), script);
 		// Only the sized read writes the size.
 		assertFalse(RemoteFiles.readScript(PATH, 0, -1).contains("CopyTo($b,0)"));
 	}

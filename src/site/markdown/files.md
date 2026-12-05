@@ -59,7 +59,9 @@ reads is read as it is at each read.
 
 `readRange()` returns the bytes read **and the size of the file** when the read opened it, in one
 remote invocation, so a caller following a log can tell, without a separate `info()`, whether the
-file grew, stayed as it was, or was truncated or replaced:
+file grew, stayed as it was, or was truncated (or replaced by a file still smaller than the
+position). A replacement that already grew past the position looks like growth: telling them apart
+takes another check, such as a hash of the first bytes:
 
 ```java
 RemoteFile.Range range = client.file("D:\\logs\\app.log").offset(position).length(1_048_576).readRange();
@@ -127,7 +129,8 @@ operation. See [Timeouts and Errors](timeouts-and-errors.html).
   a running service can be read**, and that lets them rename or delete it, so a read in progress
   never makes the application's own log rotation fail. A file held with an exclusive lock (`pagefile.sys`, live
   registry hives) fails with a *sharing violation*.
-* Every failure is a `WinRMClientException` naming its cause: path not found, a directory where a
+* Every failure is a `WinRMClientException` naming its cause (except `readRange()`, which throws
+  `java.nio.file.NoSuchFileException` for a missing path): path not found, a directory where a
   file is expected (or a file given to `list()`), access denied, sharing violation, PowerShell not
   available, or PowerShell in Constrained Language Mode.
 * A script rejected at startup by the host's per-user operation quota (as low as 15 concurrent

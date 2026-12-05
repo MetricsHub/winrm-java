@@ -197,10 +197,11 @@ final class RemoteFiles {
 	 * auto-flushing writer with a small buffer) cuts its output into 256-byte writes that leave each
 	 * read with about 4 KiB — 5 to 6 times slower (measured on Windows 2008 R2 and 2022). So the
 	 * size of a sized read is not a write of its own: the {@code $k} bytes it fills at the start of
-	 * the buffer go with the first block (an unset {@code $k} counts as 0).
+	 * the buffer go with the first block (an unset {@code $k} counts as 0). The length is read once,
+	 * into {@code $s}, so the size reported is the one a negative offset was resolved from.
 	 */
-	private static final String READ_RANGE = "try{$n=[long]%d;$l=[long]%d;"
-		+ "if($n -lt 0){$n=[Math]::Max([long]0,$f.Length+$n)};"
+	private static final String READ_RANGE = "try{$s=$f.Length;$n=[long]%d;$l=[long]%d;"
+		+ "if($n -lt 0){$n=[Math]::Max([long]0,$s+$n)};"
 		+ "$f.Position=$n;$b=New-Object byte[] %d;$o=[Console]::OpenStandardOutput();%s"
 		+ "while($l -ne 0){$c=$b.Length-$k;if($l -gt 0 -and $l -lt $c){$c=[int]$l};"
 		+ "$r=$f.Read($b,$k,$c);if($r -le 0){break};" + "$o.Write($b,0,$k+$r);$k=0;if($l -gt 0){$l-=$r}};"
@@ -210,7 +211,7 @@ final class RemoteFiles {
 	 * The start of a sized read's output (see {@link #READ_RANGE}): the length of the file at open,
 	 * {@link #SIZE_LENGTH} bytes, little-endian, like the size of {@link #PROBE}.
 	 */
-	private static final String SIZE = "[BitConverter]::GetBytes($f.Length).CopyTo($b,0);$k=8;";
+	private static final String SIZE = "[BitConverter]::GetBytes($s).CopyTo($b,0);$k=8;";
 
 	/** Write the size alone when the sized read read nothing. */
 	private static final String SIZE_ALONE = "if($k){$o.Write($b,0,8)};";
