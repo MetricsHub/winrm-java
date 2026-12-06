@@ -193,6 +193,70 @@ class RemoteFilesScriptTest {
 		assertArrayEquals(content, read(-content.length - 1000L, -1));
 	}
 
+	/** Run a sized read: its output must start with the size of the file, then the given range. */
+	private static void assertSizedRead(
+		final Path path,
+		final long size,
+		final byte[] expected,
+		final long offset,
+		final long length
+	) throws Exception {
+		final Outcome outcome = run(RemoteFiles.readScript(path.toString(), offset, length, true));
+		assertEquals(0, outcome.exitCode);
+		final ByteBuffer output = ByteBuffer.wrap(outcome.bytes).order(ByteOrder.LITTLE_ENDIAN);
+		assertEquals(size, output.getLong());
+		assertArrayEquals(expected, Arrays.copyOfRange(outcome.bytes, RemoteFiles.SIZE_LENGTH, outcome.bytes.length));
+	}
+
+	@Test
+	void sizedReadsStartWithTheSizeOfTheFile() throws Exception {
+		assertSizedRead(file, content.length, content, 0, -1);
+		assertSizedRead(file, content.length, slice(100, 200), 100, 100);
+		assertSizedRead(
+			file,
+			content.length,
+			slice(RemoteFiles.BLOCK_SIZE - 10, RemoteFiles.BLOCK_SIZE + 10),
+			RemoteFiles.BLOCK_SIZE - 10,
+			20
+		);
+		assertSizedRead(file, content.length, slice(content.length - 8192, content.length), -8192, -1);
+		// Nothing read: the size alone.
+		assertSizedRead(file, content.length, new byte[0], content.length + 10, -1);
+		assertSizedRead(file, content.length, new byte[0], 10, 0);
+		assertSizedRead(Files.write(directory.resolve("empty-sized.txt"), new byte[0]), 0, new byte[0], 0, -1);
+		assertEquals(
+			RemoteFiles.EXIT_NOT_FOUND,
+			run(RemoteFiles.readScript(directory.resolve("missing.txt").toString(), 0, -1, true)).exitCode
+		);
+	}
+
+	@Test
+	void aFileBeingReadCanBeRenamedAndDeletedByItsWriter() throws Exception {
+		final Path log = Files.write(directory.resolve("rotated.log"), "line 1\r\n".getBytes(StandardCharsets.US_ASCII));
+		// The read keeps the file open a few seconds after writing its content.
+		final String script = RemoteFiles.readScript(log.toString(), 0, -1)
+			.replace("finally{$f.Close()}", "finally{Start-Sleep 5;$f.Close()}");
+		final Process process = new ProcessBuilder(
+			"powershell.exe",
+			"-NoProfile",
+			"-NonInteractive",
+			"-EncodedCommand",
+			Base64.getEncoder().encodeToString(script.getBytes(StandardCharsets.UTF_16LE))
+		).redirectError(ProcessBuilder.Redirect.DISCARD).start();
+		try {
+			process.getOutputStream().close();
+			assertArrayEquals("line 1\r\n".getBytes(StandardCharsets.US_ASCII), process.getInputStream().readNBytes(8));
+			assertTrue(process.isAlive());
+			// Log rotation while the file is open: rename, then delete.
+			final Path rotated = Files.move(log, directory.resolve("rotated.log.1"));
+			Files.delete(rotated);
+			assertTrue(process.waitFor(60, TimeUnit.SECONDS));
+			assertEquals(0, process.exitValue());
+		} finally {
+			process.destroyForcibly();
+		}
+	}
+
 	@Test
 	void emptyFile() throws Exception {
 		final Path empty = Files.write(directory.resolve("empty.txt"), new byte[0]);

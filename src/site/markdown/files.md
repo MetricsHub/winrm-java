@@ -55,6 +55,27 @@ Ranges are **byte** ranges: a range boundary can split a multibyte character, wh
 to `U+FFFD` at the edges of a `readText`. Reads are not snapshots: a file that changes between two
 reads is read as it is at each read.
 
+### Following a log: `readRange()`
+
+`readRange()` returns the bytes read **and the size of the file** when the read opened it, in one
+remote invocation, so a caller following a log can tell, without a separate `info()`, whether the
+file grew, stayed as it was, or was truncated (or replaced by a file still smaller than the
+position). A replacement that already grew past the position looks like growth: telling them apart
+takes another check, such as a hash of the first bytes:
+
+```java
+RemoteFile.Range range = client.file("D:\\logs\\app.log").offset(position).length(1_048_576).readRange();
+if (range.size() < position) {
+    // truncated or rotated: start over from 0
+}
+position += range.bytes().length;
+```
+
+An explicit `length` bounds the read whatever `maxBytes`, so reading a range never fails on the
+cap; without a length, the read goes to the end of the file and is capped like `readBytes()`. A
+missing file (or directory) throws `java.nio.file.NoSuchFileException`; every other failure is a
+`WinRMClientException`, as for the other terminals.
+
 ## Streaming large files
 
 `readBytes()` and `readText()` hold the whole content in memory, so they are capped:
@@ -105,9 +126,11 @@ operation. See [Timeouts and Errors](timeouts-and-errors.html).
 ## Errors and requirements
 
 * The file is opened with a share mode that tolerates other writers, so **a log being written by
-  a running service can be read**. A file held with an exclusive lock (`pagefile.sys`, live
+  a running service can be read**, and that lets them rename or delete it, so a read in progress
+  never makes the application's own log rotation fail. A file held with an exclusive lock (`pagefile.sys`, live
   registry hives) fails with a *sharing violation*.
-* Every failure is a `WinRMClientException` naming its cause: path not found, a directory where a
+* Every failure is a `WinRMClientException` naming its cause (except `readRange()`, which throws
+  `java.nio.file.NoSuchFileException` for a missing path): path not found, a directory where a
   file is expected (or a file given to `list()`), access denied, sharing violation, PowerShell not
   available, or PowerShell in Constrained Language Mode.
 * A script rejected at startup by the host's per-user operation quota (as low as 15 concurrent
@@ -122,7 +145,8 @@ operation. See [Timeouts and Errors](timeouts-and-errors.html).
   output stream, past any text conversion. Neither depends on the remote console code page: every
   byte value arrives as stored, verified on Windows Server 2008 R2 (PowerShell 2.0), 2019 and 2022.
 * Remote file access never writes anything on the host: its scripts travel on the command line,
-  which limits the path to about **1,500 characters** for a read, **1,150** for `info()`, and
+  which limits the path to about **1,500 characters** for a read (**1,450** for `readRange()`),
+  **1,150** for `info()`, and
   **450** for `list()`, whose walker script is the largest (roughly half as many with accented
   letters, a third with CJK characters) — all above the classic 260-character `MAX_PATH`. A
   longer path fails with a `WinRMClientException` before anything is sent.

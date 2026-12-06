@@ -4,7 +4,19 @@ All notable changes to this project are documented in this file.
 
 ## 3.2.00
 
+### Added
+
+- **`RemoteFile.readRange()` returns the size of the file with the bytes read** (#227). One remote
+  invocation reads the configured range and reports the length of the file when it was opened, so
+  a caller following a log detects growth, truncation or rotation without a separate `info()`. An
+  explicit `length` bounds the read whatever `maxBytes`, and a missing file throws
+  `java.nio.file.NoSuchFileException`.
+
 ### Fixed
+
+- **Reading a file no longer blocks its rename or deletion** (#227). Files are now opened with
+  `FileShare.ReadWrite, Delete` instead of `ReadWrite`, so an application can rotate (rename or
+  delete) its log while the client reads it; log4j and NLog rotation failed before.
 
 - **A client no longer stays stuck on a failing authentication scheme** (#212). With an ordered
   fallback list such as `(KERBEROS, NTLM)` or `(NTLM, BASIC)`, a client that had moved past a
